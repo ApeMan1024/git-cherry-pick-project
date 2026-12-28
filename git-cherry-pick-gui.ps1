@@ -36,6 +36,13 @@ $script:opSelected      = $null        # 当前选中的操作选项 Key
 # 因此必须用它阻断项目切换 / 重复发起合并等重入操作。
 $script:mergeBusy       = $false
 
+# 同步合并（2026-11-27 需求点1）：
+#   syncQueue   待同步合并的项目 key 队列（勾选的项目，当前项目优先合并）；
+#   syncDemands 本次同步合并的需求编号列表。
+# Merge-Finish 每次结束当前项目的合并后，按队列自动续接下一个项目（用户中止/退出/取消时清空队列）。
+$script:syncQueue   = $null
+$script:syncDemands = $null
+
 # 日志缓冲：Add-Log 只入队，达到阈值或到达关键节点时才一次性写入 RichTextBox。
 # 旧实现每行都做一次 ScrollToCaret + DoEvents，批量日志（数百行）时会明显拖慢界面。
 $script:logBuffer       = New-Object System.Collections.ArrayList   # 元素：@{Text; Color}
@@ -1030,7 +1037,7 @@ function Set-DemandButtonsEnabled {
     param([bool]$Enabled)
     foreach ($b in @($ui.BtnOverwriteAdd, $ui.BtnAddDemand, $ui.BtnDelDemand,
                      $ui.BtnToggleStatus, $ui.BtnView, $ui.BtnCopyDemand, $ui.BtnSearchDemand,
-                     $ui.BtnMergeAll, $ui.BtnMerge)) {
+                     $ui.BtnMergeAll, $ui.BtnMerge, $ui.BtnSyncMerge)) {
         if ($null -ne $b) { $b.Enabled = $Enabled }
     }
     if ($null -ne $ui.TxtSearchDemand) { $ui.TxtSearchDemand.Enabled = $Enabled }
@@ -1094,13 +1101,15 @@ function Show-OperationPanel {
 function Merge-EnableDemandButtons($Enabled) {
     foreach ($b in @($ui.BtnOverwriteAdd, $ui.BtnAddDemand, $ui.BtnDelDemand,
                      $ui.BtnToggleStatus, $ui.BtnView, $ui.BtnCopyDemand, $ui.BtnSearchDemand,
-                     $ui.BtnMergeAll, $ui.BtnMerge)) {
+                     $ui.BtnMergeAll, $ui.BtnMerge, $ui.BtnSyncMerge)) {
         $b.Enabled = $Enabled
     }
     if ($null -ne $ui.TxtSearchDemand) { $ui.TxtSearchDemand.Enabled = $Enabled }
     $ui.BtnDeleteProject.Enabled = $Enabled
     $ui.BtnEditProject.Enabled   = $Enabled
     $ui.BtnAddProject.Enabled    = $Enabled
+    $ui.BtnMoveUp.Enabled        = $Enabled   # 2026-11-27 需求点2：合并期间禁止排序
+    $ui.BtnMoveDown.Enabled      = $Enabled
     $ui.ProjectList.Enabled      = $Enabled
 }
 
@@ -1168,6 +1177,10 @@ function Merge-Begin {
         # 是否已完成一次完整的提交记录扫描（Merge-Scan 写完记录文件后置为 $true）。
         # 未完成扫描时不能回写 isMerge：否则会把"尚未扫描、没有记录文件"的需求误判成「无需合并」。
         Scanned     = $false
+        # 合并前目标工作区不干净时是否执行过自动暂存（git stash push -u）。
+        # Merge-Finish 据此在收尾时执行 stash pop 恢复用户改动；pop 失败时 stash 不会被
+        # git 自动丢弃（冲突场景），日志会提示用户手动处理。
+        StashCreated = $false
     }
 
     $script:mergeBusy = $true
@@ -1364,8 +1377,29 @@ function Merge-Pull {
         $dirty = @($stLines[1..($stLines.Count - 1)] | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     }
     if ($dirty.Count -gt 0) {
-        Add-Log ("合并后项目存在未提交改动，为避免覆盖现有工作，请先提交或暂存：`n" + ($dirty -join "`n")) ([System.Drawing.Color]::Red)
-        Merge-Finish '合并中止（目标工作区不干净）'; return
+        Add-Log ("合并后项目存在未提交改动（含未跟踪文件），为避免覆盖现有工作：`n" + ($dirty -join "`n")) ([System.Drawing.Color]::DarkGoldenrod)
+        Show-OperationPanel -Message '目标工作区不干净。可选择自动暂存（git stash push -u）后继续合并，合并结束时会自动恢复改动（git stash pop）：' -Options @(
+            @{Key='A'; Label='自动暂存后继续（推荐）'},
+            @{Key='Q'; Label='退出，我自行处理'}
+        ) -NextAction {
+            param($choice)
+            $m = $script:merge
+            if ($choice -eq 'Q') {
+                Add-Log '已退出。请自行提交或暂存这些改动（git stash push -u）后再合并。' ([System.Drawing.Color]::Red)
+                Merge-Finish '合并中止（目标工作区不干净）'; return
+            }
+            # stash push -u：暂存已修改的跟踪文件 + 未跟踪文件（不含 .gitignore 忽略的文件），
+            # 使目标工作区变干净，cherry-pick 才能安全进行；改动保存在 stash 栈，不产生提交。
+            $stash = Invoke-GitGui -RepoPath $m.Target -Arguments @('stash','push','-u','-m','auto-stash-before-cherry-pick-gui')
+            if ($stash.ExitCode -ne 0) {
+                Add-Log "git stash 执行失败：`n$($stash.Output)" ([System.Drawing.Color]::Red)
+                Merge-Finish '合并中止（自动暂存失败）'; return
+            }
+            $m.StashCreated = $true
+            Add-Log '已自动暂存本地改动（含未跟踪文件），工作区已干净；合并结束后将自动恢复（stash pop）。' ([System.Drawing.Color]::Green)
+            Merge-Pull; return
+        }
+        return
     }
 
     Add-Log '更新目标分支到最新状态（git pull）...' ([System.Drawing.Color]::DarkCyan)
@@ -1843,6 +1877,19 @@ function Merge-Finish {
     param([string]$Message)
     $m = $script:merge
     Add-Log ("========== {0} ==========" -f $Message) ([System.Drawing.Color]::DarkCyan)
+    # 自动恢复合并前暂存的本地改动。所有出口（完成/中止/取消）都会经过这里；
+    # 若此时 cherry-pick 仍处于冲突未解决状态，pop 会失败且 stash 不会被丢弃，提示用户手动处理。
+    if (($null -ne $m) -and $m.StashCreated) {
+        $pop = Invoke-GitGui -RepoPath $m.Target -Arguments @('stash','pop')
+        if ($pop.ExitCode -eq 0) {
+            Add-Log '已恢复合并前自动暂存的本地改动（git stash pop）。' ([System.Drawing.Color]::Green)
+            if (-not [string]::IsNullOrWhiteSpace($pop.Output)) { Add-Log $pop.Output ([System.Drawing.Color]::Gray) }
+        }
+        else {
+            Add-Log ("自动恢复暂存失败（可能与本次合并的改动冲突，或工作区仍有未完成状态）。`nstash 记录未丢弃，请手动处理完冲突后执行 git stash pop 恢复改动：`n$($pop.Output)") ([System.Drawing.Color]::Red)
+        }
+        $m.StashCreated = $false
+    }
     Flush-Log
     Hide-OperationPanel
     $script:mergeBusy = $false
@@ -1872,6 +1919,33 @@ function Merge-Finish {
         Refresh-DemandList
     }
     $script:merge = $null
+
+    # 2026-11-27 需求点1：同步合并队列 —— 当前项目合并结束后自动续接下一个勾选项目。
+    # 用户显式中止 / 退出 / 取消本次合并时，视为叫停整个同步合并，清空剩余队列；
+    # 正常结束（含"无需 cherry-pick""未检索到可合并提交"等）则继续下一个项目——
+    # 各目标仓库相互独立，某个项目无可合并提交不代表其余项目也没有。
+    if (($null -ne $script:syncQueue) -and ($script:syncQueue.Count -gt 0)) {
+        if ($Message -match '中止|退出|已取消') {
+            $remain = $script:syncQueue.Count
+            $script:syncQueue.Clear()
+            $script:syncDemands = $null
+            Add-LogNow ("同步合并已随本次停止，剩余 {0} 个项目未执行同步合并。" -f $remain) ([System.Drawing.Color]::DarkGoldenrod)
+        }
+        else {
+            $nextKey = [string]$script:syncQueue[0]
+            $script:syncQueue.RemoveAt(0)
+            $nextDemands = $script:syncDemands
+            Add-Log ("同步合并：继续下一个项目 [{0}]（剩余 {1} 个）。" -f $nextKey, $script:syncQueue.Count) ([System.Drawing.Color]::DarkCyan)
+            Flush-Log
+            # 先设置左侧列表选中项（触发 SelectedIndexChanged 切换项目），
+            # 若事件未生效再用 Select-Project 显式兜底，保证 Merge-Begin 用到的是正确的当前项目。
+            $ui.ProjectList.SelectedItem = $nextKey
+            if (-not [string]::Equals([string]$script:currentProject, $nextKey, [StringComparison]::OrdinalIgnoreCase)) {
+                Select-Project -Key $nextKey
+            }
+            Merge-Begin -DemandNos ([System.Collections.ArrayList]$nextDemands)
+        }
+    }
 }
 
 # =========================================================================
@@ -2516,6 +2590,257 @@ function Demand-MergeSelected {
 }
 
 # =========================================================================
+# 同步合并（2026-11-27 需求点1）
+# =========================================================================
+function Get-SyncCandidateProjectsGui {
+    <#
+      同步合并候选项目：合并前项目地址（解析为绝对路径后、忽略大小写比较）
+      与当前项目一致的**其他**项目（当前项目自身不进入候选，它是合并的起点）。
+      Get-ProjectPaths 抛错（项目配置缺失等）的项目直接跳过，不进入候选。
+      纯逻辑 + 本地配置读取（零 git 调用），便于隔离验证。
+    #>
+    param([Parameter(Mandatory=$true)][string]$CurrentKey)
+    $result = New-Object System.Collections.ArrayList
+    if ([string]::IsNullOrWhiteSpace($CurrentKey)) { return ,$result }
+    if (-not $script:warehouse.ContainsKey($CurrentKey)) { return ,$result }
+    try { $curSource = (Get-ProjectPaths -Key $CurrentKey).Source } catch { return ,$result }
+    foreach ($k in $script:projectOrder) {
+        if ([string]::Equals([string]$k, $CurrentKey, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        try { $src = (Get-ProjectPaths -Key $k).Source } catch { continue }
+        if ([string]::Equals([string]$src, $curSource, [StringComparison]::OrdinalIgnoreCase)) { [void]$result.Add([string]$k) }
+    }
+    return ,$result
+}
+
+function Add-SyncDemandsToProject {
+    <#
+      2026-11-27 需求点1：把同步合并的需求编号补进指定项目的需求编号文件。
+        - 已存在（忽略大小写）的需求保持原样：isMerge 与 remark 均不动（不覆盖、不清空）；
+        - 缺失的需求新增：isMerge = 未合并(0)，remark = "同步自动新增"；
+        - 新增条目统一置顶（与「新增」按钮的现有行为一致），历史条目顺序保持不变。
+      需求编号文件不存在时按空列表处理，写入时自动创建。
+      返回 [PSCustomObject]@{ Added; Skipped }（Skipped = 已存在/输入内部重复条数）。
+    #>
+    param(
+        [Parameter(Mandatory=$true)][string]$Key,
+        [Parameter(Mandatory=$true)][AllowEmptyCollection()][string[]]$DemandNos
+    )
+    $paths = Get-ProjectPaths -Key $Key
+    $entries = Read-DemandListFile -Path $paths.DemandFile   # 文件不存在时返回空列表
+    $existing = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($e in $entries) {
+        if ($null -eq $e) { continue }
+        [void]$existing.Add(([string]$e.commitText).Trim().ToUpperInvariant())
+    }
+    $front = New-Object System.Collections.ArrayList
+    $seen  = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $added = 0
+    $skipped = 0
+    foreach ($dn in $DemandNos) {
+        $d = ([string]$dn).Trim()
+        if ([string]::IsNullOrWhiteSpace($d)) { continue }
+        $u = $d.ToUpperInvariant()
+        if (-not $seen.Add($u)) { $skipped++; continue }    # 输入内部重复
+        if ($existing.Contains($u)) { $skipped++; continue } # 项目中已存在：保持原样
+        [void]$front.Add([ordered]@{ commitText = $d; isMerge = $script:FlagUnmerged; remark = '同步自动新增' })
+        $added++
+    }
+    if ($added -gt 0) {
+        $arr = New-Object System.Collections.ArrayList
+        foreach ($n in $front) { [void]$arr.Add($n) }
+        foreach ($e in $entries) {
+            if ($null -eq $e) { continue }
+            [void]$arr.Add([ordered]@{ commitText = [string]$e.commitText; isMerge = $e.isMerge; remark = [string]$e.remark })
+        }
+        Save-DemandListFile -Path $paths.DemandFile -Entries $arr
+    }
+    return [PSCustomObject]@{ Added = $added; Skipped = $skipped }
+}
+
+function Show-SyncMergeDialog {
+    <#
+      同步合并项目选择弹窗：列出合并前项目地址与当前项目一致的候选项目（CheckedListBox 多选）。
+      确定返回勾选的项目 key 数组；取消返回 $null。
+    #>
+    param(
+        [Parameter(Mandatory=$true)][string]$CurrentKey,
+        [Parameter(Mandatory=$true)][string]$SourcePath,
+        [Parameter(Mandatory=$true)][AllowEmptyCollection()]$Candidates
+    )
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = '同步合并 - 选择参与项目'
+    $form.ClientSize = New-Object System.Drawing.Size(460, 410)
+    $form.StartPosition = 'CenterParent'
+    $form.FormBorderStyle = 'FixedDialog'
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+
+    $lblCur = New-Object System.Windows.Forms.Label
+    $lblCur.Text = "当前项目：$CurrentKey`n合并前项目地址：$SourcePath"
+    $lblCur.Location = New-Object System.Drawing.Point(15,12); $lblCur.Size = New-Object System.Drawing.Size(430,40)
+    $form.Controls.Add($lblCur)
+
+    $lblTip = New-Object System.Windows.Forms.Label
+    $lblTip.Text = '以下项目的合并前项目地址与当前项目一致，请勾选需要同步合并的项目：'
+    $lblTip.Location = New-Object System.Drawing.Point(15,56); $lblTip.Size = New-Object System.Drawing.Size(430,20)
+    $form.Controls.Add($lblTip)
+
+    $clb = New-Object System.Windows.Forms.CheckedListBox
+    $clb.CheckOnClick = $true
+    $clb.IntegralHeight = $false
+    $clb.BorderStyle = 'FixedSingle'
+    $clb.Location = New-Object System.Drawing.Point(15,80); $clb.Size = New-Object System.Drawing.Size(430,250)
+    foreach ($k in $Candidates) { [void]$clb.Items.Add([string]$k) }
+    $form.Controls.Add($clb)
+
+    $btnAll = New-Object System.Windows.Forms.Button; $btnAll.Text = '全选'; $btnAll.Location = New-Object System.Drawing.Point(15,338); $btnAll.Size = New-Object System.Drawing.Size(80,26); $form.Controls.Add($btnAll)
+    $btnNone = New-Object System.Windows.Forms.Button; $btnNone.Text = '清空'; $btnNone.Location = New-Object System.Drawing.Point(105,338); $btnNone.Size = New-Object System.Drawing.Size(80,26); $form.Controls.Add($btnNone)
+    $btnAll.Add_Click({ for ($i = 0; $i -lt $clb.Items.Count; $i++) { $clb.SetItemChecked($i, $true) } })
+    $btnNone.Add_Click({ for ($i = 0; $i -lt $clb.Items.Count; $i++) { $clb.SetItemChecked($i, $false) } })
+
+    $btnOk = New-Object System.Windows.Forms.Button; $btnOk.Text = '确定'; $btnOk.Location = New-Object System.Drawing.Point(270,372); $btnOk.Size = New-Object System.Drawing.Size(80,28); $form.Controls.Add($btnOk)
+    $btnCancel = New-Object System.Windows.Forms.Button; $btnCancel.Text = '取消'; $btnCancel.Location = New-Object System.Drawing.Point(360,372); $btnCancel.Size = New-Object System.Drawing.Size(80,28); $form.Controls.Add($btnCancel)
+    $btnCancel.Add_Click({ $form.DialogResult = 'Cancel'; $form.Close() })
+    $btnOk.Add_Click({ $form.DialogResult = 'OK'; $form.Close() })
+
+    if ($form.ShowDialog() -eq 'OK') {
+        return @($clb.CheckedItems | ForEach-Object { $_.ToString() })
+    }
+    return $null
+}
+
+function Demand-SyncMerge {
+    <#
+      2026-11-27 需求点1：同步合并入口。
+      流程：选中需求 -> 弹窗勾选与当前项目「合并前地址」一致的项目 ->
+            确认时再次校验地址一致（不一致不能同步合并）->
+            给勾选项目自动补缺失需求（备注"同步自动新增"）->
+            从当前项目开始执行合并，Merge-Finish 结束后按队列自动续接其余勾选项目。
+      参与合并的项目 = 当前项目 + 弹窗勾选的项目。
+    #>
+    if ($script:mergeBusy) { return }
+    $key = $script:currentProject
+    if ([string]::IsNullOrWhiteSpace($key)) {
+        [System.Windows.Forms.MessageBox]::Show('请先选择项目。','提示','OK','Information'); return
+    }
+    $sel = @($ui.DemandList.SelectedItems)
+    if ($sel.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show('请先选中一条或多条需要合并的需求编号（可按住 Ctrl / Shift 多选）。','提示','OK','Information'); return
+    }
+    $todo = New-Object System.Collections.ArrayList
+    $skippedFlag = 0
+    foreach ($it in $sel) {
+        $flag = ([string]$it.Tag).Trim()
+        if ([string]::IsNullOrWhiteSpace($flag) -or ($flag -eq $script:FlagUnmerged)) { [void]$todo.Add($it.SubItems[1].Text) }
+        else { $skippedFlag++ }
+    }
+    if ($todo.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show('请选择「未合并」的需求编号进行同步合并（已合并/无需合并的需求会被跳过）。','提示','OK','Information'); return
+    }
+    if ($skippedFlag -gt 0) {
+        Add-LogNow ("同步合并：已跳过 {0} 条不属于「未合并」的需求。" -f $skippedFlag) ([System.Drawing.Color]::DarkGoldenrod)
+    }
+
+    try { $curPaths = Get-ProjectPaths -Key $key }
+    catch {
+        Add-LogNow "读取当前项目配置失败：$($_.Exception.Message)" ([System.Drawing.Color]::Red); return
+    }
+
+    $candidates = Get-SyncCandidateProjectsGui -CurrentKey $key
+    if ($candidates.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show('没有找到合并前项目地址与当前项目一致的其他项目，无需同步合并。','提示','OK','Information'); return
+    }
+
+    $picked = Show-SyncMergeDialog -CurrentKey $key -SourcePath $curPaths.Source -Candidates $candidates
+    if ($null -eq $picked -or $picked.Count -eq 0) { return }
+
+    # 确认同步时再次校验：参与同步合并的每个项目，合并前项目地址必须与当前项目一致
+    $bad = New-Object System.Collections.ArrayList
+    foreach ($k in $picked) {
+        try { $src = (Get-ProjectPaths -Key $k).Source } catch { $src = $null }
+        if (-not [string]::Equals([string]$src, [string]$curPaths.Source, [StringComparison]::OrdinalIgnoreCase)) { [void]$bad.Add([string]$k) }
+    }
+    if ($bad.Count -gt 0) {
+        [System.Windows.Forms.MessageBox]::Show("以下项目的合并前项目地址与当前项目不一致，不能进行同步合并：`n`n" + ($bad -join "`n"), '校验失败', 'OK', 'Warning'); return
+    }
+
+    # 参与项目的合并前/后地址必须真实存在，避免队列续接时在 Merge-Begin 前置校验处中断卡住队列
+    foreach ($k in $picked) {
+        try { $p = Get-ProjectPaths -Key $k } catch { continue }
+        if (-not (Test-Path -LiteralPath $p.Source -PathType Container) -or -not (Test-Path -LiteralPath $p.Target -PathType Container)) {
+            [System.Windows.Forms.MessageBox]::Show("项目 [$k] 的合并前或合并后项目地址不存在，无法参与同步合并，请先检查该项目配置。", '校验失败', 'OK', 'Warning'); return
+        }
+    }
+
+    # 自动补充缺失需求（备注：同步自动新增）；已存在的保持原样。任一项目补录失败则整体取消。
+    foreach ($k in $picked) {
+        try {
+            $r = Add-SyncDemandsToProject -Key $k -DemandNos @($todo)
+            Add-LogNow ("项目 [{0}]：自动新增 {1} 条需求（备注：同步自动新增），已存在保持原样 {2} 条。" -f $k, $r.Added, $r.Skipped) ([System.Drawing.Color]::Green)
+        }
+        catch {
+            Add-LogNow ("项目 [{0}] 补充需求失败，同步合并已取消：{1}" -f $k, $_.Exception.Message) ([System.Drawing.Color]::Red)
+            return
+        }
+    }
+
+    # 启动同步合并：当前项目先合并（走既有合并引擎），其余勾选项目进入队列由 Merge-Finish 续接
+    $script:syncQueue = New-Object System.Collections.ArrayList
+    foreach ($k in $picked) { [void]$script:syncQueue.Add([string]$k) }
+    $script:syncDemands = @($todo)
+    Add-LogNow ("同步合并开始：共 {0} 个项目参与（当前项目 [{1}] 优先），需求 {2} 条。" -f ($picked.Count + 1), $key, $todo.Count) ([System.Drawing.Color]::DarkCyan)
+    Merge-Begin -DemandNos $todo
+}
+
+function Move-ProjectOrderItem {
+    <#
+      2026-11-27 需求点2：纯逻辑 —— 在项目顺序表中把指定项目上移/下移一格。
+      不直接修改传入的 Order、不写盘，返回新顺序，便于隔离验证与失败时保持原状。
+      返回 [PSCustomObject]@{ Order = 新顺序(ArrayList); Moved = 是否移动; NewIndex = 新位置 }
+    #>
+    param(
+        [Parameter(Mandatory=$true)][System.Collections.ArrayList]$Order,
+        [Parameter(Mandatory=$true)][string]$Key,
+        [ValidateSet('Up','Down')][string]$Direction
+    )
+    $newOrder = New-Object System.Collections.ArrayList
+    foreach ($k in $Order) { [void]$newOrder.Add([string]$k) }
+    $idx = $newOrder.IndexOf([string]$Key)
+    if ($idx -lt 0) { return [PSCustomObject]@{ Order = $newOrder; Moved = $false; NewIndex = -1 } }
+    $newIdx = if ($Direction -eq 'Up') { $idx - 1 } else { $idx + 1 }
+    if ($newIdx -lt 0 -or $newIdx -ge $newOrder.Count) {
+        return [PSCustomObject]@{ Order = $newOrder; Moved = $false; NewIndex = $idx }
+    }
+    $newOrder.RemoveAt($idx)
+    $newOrder.Insert($newIdx, [string]$Key)
+    return [PSCustomObject]@{ Order = $newOrder; Moved = $true; NewIndex = $newIdx }
+}
+
+function Move-ProjectOrder {
+    # 2026-11-27 需求点2：项目排序 —— 上移/下移选中的单个项目，保存到 warehouse.json 并保持选中。
+    param([ValidateSet('Up','Down')][string]$Direction)
+    if ($script:mergeBusy) { return }
+    $sel = @($ui.ProjectList.SelectedItems | Where-Object { $null -ne $_ })
+    if ($sel.Count -ne 1) {
+        [System.Windows.Forms.MessageBox]::Show('请选择且仅选择一个项目进行排序。','提示','OK','Information'); return
+    }
+    $key = $sel[0].ToString()
+    $r = Move-ProjectOrderItem -Order $script:projectOrder -Key $key -Direction $Direction
+    if (-not $r.Moved) {
+        $edge = if ($Direction -eq 'Up') { '已经在第一位' } else { '已经在最后一位' }
+        Add-LogNow ("项目 [{0}] {1}，顺序未变化。" -f $key, $edge) ([System.Drawing.Color]::Gray)
+        return
+    }
+    $script:projectOrder = $r.Order
+    Save-Warehouse
+    Refresh-ProjectList
+    # 保持被移动项目的选中状态（选中事件会重新加载该项目的需求列表，顺序变化不影响需求数据）
+    $ui.ProjectList.SelectedItem = $key
+    $dirText = if ($Direction -eq 'Up') { '上移' } else { '下移' }
+    Add-LogNow ("已将项目 [{0}] {1} 至第 {2} 位（共 {3} 个），顺序已保存到 warehouse.json。" -f $key, $dirText, ($r.NewIndex + 1), $script:projectOrder.Count) ([System.Drawing.Color]::Green)
+}
+
+# =========================================================================
 # 主窗体构建
 # =========================================================================
 function Build-MainForm {
@@ -2537,7 +2862,11 @@ function Build-MainForm {
     $btnAddProject = New-Object System.Windows.Forms.Button; $btnAddProject.Text = '新增项目'; $btnAddProject.Location = New-Object System.Drawing.Point(15,10); $btnAddProject.Size = New-Object System.Drawing.Size(110,30); $topPanel.Controls.Add($btnAddProject)
     $btnEditProject = New-Object System.Windows.Forms.Button; $btnEditProject.Text = '修改项目'; $btnEditProject.Location = New-Object System.Drawing.Point(140,10); $btnEditProject.Size = New-Object System.Drawing.Size(110,30); $topPanel.Controls.Add($btnEditProject)
     $btnDeleteProject = New-Object System.Windows.Forms.Button; $btnDeleteProject.Text = '删除项目'; $btnDeleteProject.Location = New-Object System.Drawing.Point(265,10); $btnDeleteProject.Size = New-Object System.Drawing.Size(110,30); $topPanel.Controls.Add($btnDeleteProject)
-    $lblTitle = New-Object System.Windows.Forms.Label; $lblTitle.Text = '项目配置（warehouse.json）'; $lblTitle.Location = New-Object System.Drawing.Point(420,16); $lblTitle.Size = New-Object System.Drawing.Size(300,20); $lblTitle.Font = New-Object System.Drawing.Font('Microsoft YaHei', 10, [System.Drawing.FontStyle]::Bold); $topPanel.Controls.Add($lblTitle)
+    # 2026-11-27 需求点2：项目排序 —— 同一个项目存在多个合并后地址时会建立多个项目渠道，
+    # 这些项目合并前地址相同，应靠在一起方便管理；用上移/下移调整顺序并持久化到 warehouse.json。
+    $btnMoveUp = New-Object System.Windows.Forms.Button; $btnMoveUp.Text = '上移'; $btnMoveUp.Location = New-Object System.Drawing.Point(390,10); $btnMoveUp.Size = New-Object System.Drawing.Size(90,30); $topPanel.Controls.Add($btnMoveUp)
+    $btnMoveDown = New-Object System.Windows.Forms.Button; $btnMoveDown.Text = '下移'; $btnMoveDown.Location = New-Object System.Drawing.Point(490,10); $btnMoveDown.Size = New-Object System.Drawing.Size(90,30); $topPanel.Controls.Add($btnMoveDown)
+    $lblTitle = New-Object System.Windows.Forms.Label; $lblTitle.Text = '项目配置（warehouse.json）'; $lblTitle.Location = New-Object System.Drawing.Point(620,16); $lblTitle.Size = New-Object System.Drawing.Size(300,20); $lblTitle.Font = New-Object System.Drawing.Font('Microsoft YaHei', 10, [System.Drawing.FontStyle]::Bold); $topPanel.Controls.Add($lblTitle)
 
     # ---------- 主区域：左(项目列表) / 右(两栏) ----------
     $mainSplit = New-Object System.Windows.Forms.SplitContainer
@@ -2642,6 +2971,8 @@ function Build-MainForm {
     $btnCopyDemand = New-Object System.Windows.Forms.Button; $btnCopyDemand.Text = '复制'; $btnCopyDemand.Size = New-Object System.Drawing.Size(75,28); $opBtnPanel.Controls.Add($btnCopyDemand)
     $btnMergeAll = New-Object System.Windows.Forms.Button; $btnMergeAll.Text = '全部合并'; $btnMergeAll.Size = New-Object System.Drawing.Size(75,28); $btnMergeAll.BackColor = [System.Drawing.Color]::LightGreen; $opBtnPanel.Controls.Add($btnMergeAll)
     $btnMerge = New-Object System.Windows.Forms.Button; $btnMerge.Text = '合并'; $btnMerge.Size = New-Object System.Drawing.Size(75,28); $btnMerge.BackColor = [System.Drawing.Color]::LightGreen; $opBtnPanel.Controls.Add($btnMerge)
+    # 2026-11-27 需求点1：同步合并 —— 把选中的需求同步合并到合并前地址一致的其他项目
+    $btnSyncMerge = New-Object System.Windows.Forms.Button; $btnSyncMerge.Text = '同步合并'; $btnSyncMerge.Size = New-Object System.Drawing.Size(75,28); $btnSyncMerge.BackColor = [System.Drawing.Color]::LightBlue; $opBtnPanel.Controls.Add($btnSyncMerge)
 
     # ---------- 检索行（优化版本8 追加）：独立一行，位于需求列表标题上方，静态过滤需求列表 ----------
     # 输入即过滤（TextChanged），只显示命中的需求编号；清空输入框恢复全量显示。
@@ -2738,6 +3069,10 @@ function Build-MainForm {
     $btnView.Add_Click({ Demand-View })
     $btnMergeAll.Add_Click({ Demand-MergeAll })
     $btnMerge.Add_Click({ Demand-MergeSelected })
+    # 2026-11-27 需求点1 / 需求点2：同步合并与项目排序
+    $btnSyncMerge.Add_Click({ Demand-SyncMerge })
+    $btnMoveUp.Add_Click({ Move-ProjectOrder -Direction 'Up' })
+    $btnMoveDown.Add_Click({ Move-ProjectOrder -Direction 'Down' })
 
     $opConfirm.Add_Click({
         if ($null -eq $script:opSelected) { return }
@@ -2749,7 +3084,7 @@ function Build-MainForm {
 
     # 初始禁用需求操作按钮，待选择项目后启用
     foreach ($b in @($btnOverwriteAdd, $btnAddDemand, $btnDelDemand, $btnToggleStatus, $btnView,
-                     $btnCopyDemand, $btnSearchDemand, $btnMergeAll, $btnMerge)) { $b.Enabled = $false }
+                     $btnCopyDemand, $btnSearchDemand, $btnMergeAll, $btnMerge, $btnSyncMerge)) { $b.Enabled = $false }
     $txtSearchDemand.Enabled = $false
 
     # 保存句柄
@@ -2773,6 +3108,9 @@ function Build-MainForm {
     $ui.BtnView          = $btnView
     $ui.BtnMergeAll      = $btnMergeAll
     $ui.BtnMerge         = $btnMerge
+    $ui.BtnSyncMerge     = $btnSyncMerge
+    $ui.BtnMoveUp        = $btnMoveUp
+    $ui.BtnMoveDown      = $btnMoveDown
     $ui.BtnAddProject    = $btnAddProject
     $ui.BtnEditProject   = $btnEditProject
     $ui.BtnDeleteProject = $btnDeleteProject
